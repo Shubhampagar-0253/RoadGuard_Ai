@@ -4,20 +4,23 @@ from pathlib import Path
 from io import BytesIO
 
 import cv2
-import numpy as np
 import torch
 import uuid
 
 from PIL import Image, UnidentifiedImageError
 from backend.app.routers.inspections import router as inspections_router
-from fastapi import FastAPI, UploadFile, File, HTTPException, Depends
+from fastapi import FastAPI, UploadFile, File, HTTPException, Depends, Query
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
-
+from backend.app.routers.analytics import router as analytics_router
 from ultralytics import YOLO
 
 from backend.app.database import get_db, engine, Base
 from backend.app.models import Inspection
+from backend.app.predictions import (
+    summarize_detections_by_class,
+    to_yolo_bgr
+)
 
 # ==========================================
 # 1. APPLICATION CONFIGURATION
@@ -28,6 +31,7 @@ app = FastAPI(
     description="AI-powered Road Damage Detection and Inspection Platform",
     version="1.0.0"
 )
+app.include_router(analytics_router)
 app.include_router(inspections_router)
 BASE_DIR = Path(__file__).resolve().parents[2]
 MODEL_PATH = BASE_DIR / "models" / "best.pt"
@@ -38,7 +42,7 @@ ANNOTATED_DIR = UPLOAD_DIR / "annotated"
 ORIGINAL_DIR.mkdir(parents=True, exist_ok=True)
 ANNOTATED_DIR.mkdir(parents=True, exist_ok=True)
 
-CONFIDENCE_THRESHOLD = 0.05
+CONFIDENCE_THRESHOLD = 0.01
 MAX_IMAGE_SIZE = 10 * 1024 * 1024
 
 DEVICE = 0 if torch.cuda.is_available() else "cpu"
@@ -100,6 +104,11 @@ def health_check():
 @app.post("/predict")
 def predict_road_damage(
     file: UploadFile = File(...),
+    confidence_threshold: float = Query(
+        CONFIDENCE_THRESHOLD,
+        ge=0.01,
+        le=1.0
+    ),
     db: Session = Depends(get_db)
 ):
 
@@ -175,7 +184,7 @@ def predict_road_damage(
         BASE_DIR
     ).as_posix()
 
-    image_array = np.array(image)
+    image_array = to_yolo_bgr(image)
 
     # --------------------------------------
     # D. Run YOLO inference
@@ -183,8 +192,10 @@ def predict_road_damage(
 
     results = model.predict(
         source=image_array,
-        conf=CONFIDENCE_THRESHOLD,
+        conf=confidence_threshold,
         device=DEVICE,
+        classes=None,
+        agnostic_nms=False,
         verbose=False
     )
 
@@ -224,11 +235,17 @@ def predict_road_damage(
 
                 detections.append(detection)
 
+    class_summary = summarize_detections_by_class(
+        detections,
+        model.names.values()
+    )
+
     # --------------------------------------
     # F. Generate annotated image
     # --------------------------------------
 
     annotated_image_base64 = None
+    annotated_relative_path = None
 
     if results:
 
@@ -240,29 +257,23 @@ def predict_road_damage(
         )
         annotated_path = ANNOTATED_DIR / f"{image_id}.jpg"
 
-        saved = cv2.imwrite(
-            str(annotated_path),
-            annotated_image
-        )
-
-        if not saved:
-            raise HTTPException(
-                status_code=500,
-                detail="Could not save annotated image."
-            )
-
-        annotated_relative_path = annotated_path.relative_to(
-            BASE_DIR
-        ).as_posix()
-
-
-        
-
         if not success:
             raise HTTPException(
                 status_code=500,
                 detail="Could not encode annotated image."
             )
+
+        try:
+            annotated_path.write_bytes(buffer.tobytes())
+        except OSError as error:
+            raise HTTPException(
+                status_code=500,
+                detail="Could not save annotated image."
+            ) from error
+
+        annotated_relative_path = annotated_path.relative_to(
+            BASE_DIR
+        ).as_posix()
 
         annotated_image_base64 = base64.b64encode(
             buffer.tobytes()
@@ -277,7 +288,7 @@ def predict_road_damage(
         image_width=width,
         image_height=height,
         total_detections=len(detections),
-        confidence_threshold=CONFIDENCE_THRESHOLD,
+        confidence_threshold=confidence_threshold,
         device=DEVICE_NAME,
         detections=detections,
         original_image_path=original_relative_path,
@@ -311,11 +322,12 @@ def predict_road_damage(
             "height": height
         },
 
-        "confidence_threshold": CONFIDENCE_THRESHOLD,
+        "confidence_threshold": confidence_threshold,
         "device": DEVICE_NAME,
 
         "total_detections": len(detections),
         "detections": detections,
+        "class_summary": class_summary,
         "original_image_path": original_relative_path,
         "annotated_image_path": annotated_relative_path,
         "annotated_image": {
